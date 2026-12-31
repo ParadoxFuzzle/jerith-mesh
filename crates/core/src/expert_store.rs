@@ -23,7 +23,7 @@
 //! the store boundary (`run(expert_id, input) -> Vec<f32>`) does not move.
 
 use anyhow::{Context as _, Result};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -696,14 +696,29 @@ pub struct StoreStatsSnapshot {
 struct CacheEntry {
     weights: Arc<ExpertWeights>,
     bytes: usize,
+    /// Monotonic LRU stamp: larger = more recently used. Hits update this in
+    /// O(1) instead of scanning/rewriting the whole order list.
+    last_used: u64,
 }
 
 #[derive(Default)]
 struct ExpertCache {
     entries: HashMap<String, CacheEntry>,
-    /// LRU order: front = least recently used.
-    order: VecDeque<String>,
+    clock: u64,
     bytes: usize,
+}
+
+impl ExpertCache {
+    /// Remove the least-recently-used unpinned entry; returns its bytes.
+    fn evict_lru_unpinned(&mut self, pinned: &std::collections::HashSet<String>) -> Option<usize> {
+        let victim = self
+            .entries
+            .iter()
+            .filter(|(id, _)| !pinned.contains(*id))
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(id, _)| id.clone())?;
+        self.entries.remove(&victim).map(|e| e.bytes)
+    }
 }
 
 /// The on-demand expert store: `dir` holds `<expert_id>.expert` files,
@@ -865,15 +880,12 @@ impl ExpertStore {
                 // even the governor's full shed. When every resident id is
                 // pinned the shed stops — pins may exceed the cache
                 // budget, that is the operator's ask, stated loudly here.
-                let Some(pos) = cache.order.iter().position(|id| !pinned.contains(id)) else {
+                let Some(bytes) = cache.evict_lru_unpinned(&pinned) else {
                     break;
                 };
-                let victim = cache.order.remove(pos).expect("position just checked");
-                if let Some(entry) = cache.entries.remove(&victim) {
-                    cache.bytes = cache.bytes.saturating_sub(entry.bytes);
-                    shed += entry.bytes;
-                    self.stats.evictions.fetch_add(1, Ordering::Relaxed);
-                }
+                cache.bytes = cache.bytes.saturating_sub(bytes);
+                shed += bytes;
+                self.stats.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
         if shed > 0 {
@@ -902,11 +914,12 @@ impl ExpertStore {
     pub fn get(&self, expert_id: &str) -> Result<Arc<ExpertWeights>> {
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            let hit = cache.entries.get(expert_id).map(|e| Arc::clone(&e.weights));
-            if let Some(weights) = hit {
-                // LRU touch: move to the back (most recently used).
-                cache.order.retain(|id| id != expert_id);
-                cache.order.push_back(expert_id.to_string());
+            cache.clock += 1;
+            let clock = cache.clock;
+            if let Some(entry) = cache.entries.get_mut(expert_id) {
+                // LRU touch in O(1).
+                entry.last_used = clock;
+                let weights = Arc::clone(&entry.weights);
                 drop(cache);
                 self.stats.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(weights);
@@ -940,28 +953,29 @@ impl ExpertStore {
         }
         let bytes = weights.bytes();
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.clock += 1;
+        let clock = cache.clock;
+        if let Some(old) = cache.entries.remove(expert_id) {
+            cache.bytes = cache.bytes.saturating_sub(old.bytes);
+        }
         cache.entries.insert(
             expert_id.to_string(),
             CacheEntry {
                 weights: Arc::clone(&weights),
                 bytes,
+                last_used: clock,
             },
         );
-        cache.order.retain(|id| id != expert_id);
-        cache.order.push_back(expert_id.to_string());
         cache.bytes += bytes;
         let pinned = self.pinned.lock().unwrap_or_else(|e| e.into_inner());
         while cache.bytes > self.cache_budget {
             // Same pin rule as `evict_to`: the draft tier is never an
             // over-budget victim; only pinned entries stop the shedding.
-            let Some(pos) = cache.order.iter().position(|id| !pinned.contains(id)) else {
+            let Some(victim_bytes) = cache.evict_lru_unpinned(&pinned) else {
                 break;
             };
-            let victim = cache.order.remove(pos).expect("position just checked");
-            if let Some(entry) = cache.entries.remove(&victim) {
-                cache.bytes = cache.bytes.saturating_sub(entry.bytes);
-                self.stats.evictions.fetch_add(1, Ordering::Relaxed);
-            }
+            cache.bytes = cache.bytes.saturating_sub(victim_bytes);
+            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
         }
         Ok(weights)
     }
@@ -995,8 +1009,9 @@ impl ExpertStore {
         let path = self.path_for(&weights.id);
         weights.write_to(&path)?;
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.entries.remove(&weights.id);
-        cache.order.retain(|id| id != &weights.id);
+        if let Some(old) = cache.entries.remove(&weights.id) {
+            cache.bytes = cache.bytes.saturating_sub(old.bytes);
+        }
         Ok(())
     }
 

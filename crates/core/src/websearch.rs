@@ -31,6 +31,8 @@
 //! gateway's own callers (Discord bot tool loop, CLI scripts) hit
 //! `/v1/skills/web/*`, and Brave/page servers see a stateless GET.
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -472,11 +474,21 @@ pub fn html_to_page(url: &str, html: &str, max_chars: usize, status: u16) -> Pag
     }
 }
 
+/// Case-insensitive ASCII byte search from `from` (same byte offsets as a
+/// lowercased copy, without copying the whole page).
+fn find_ascii_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    let first = *needle.first()?;
+    let max = hay.len().checked_sub(needle.len())?;
+    (from..=max).find(|&i| {
+        hay[i].eq_ignore_ascii_case(&first) && hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
+    })
+}
+
 fn extract_title(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find("<title")?;
-    let gt = lower[start..].find('>')? + start + 1;
-    let end = lower[gt..].find("</title")? + gt;
+    let bytes = html.as_bytes();
+    let start = find_ascii_ci(bytes, b"<title", 0)?;
+    let gt = start + find_ascii_ci(&bytes[start..], b">", 0)? + 1;
+    let end = gt + find_ascii_ci(&bytes[gt..], b"</title", 0)?;
     let t = strip_tags(&html[gt..end]).trim().to_string();
     (!t.is_empty()).then_some(t)
 }
@@ -485,8 +497,7 @@ fn extract_title(html: &str) -> Option<String> {
 /// strip comments/scripts/styles → newline at block ends → drop tags →
 /// decode entities → collapse whitespace.
 fn extract_text(html: &str) -> String {
-    let mut owned = html.to_string();
-    for pat in [
+    static STRIP_PATTERNS: &[&str] = &[
         r"(?is)<!--.*?-->",
         r"(?is)<script\b[^>]*>.*?</script\s*>",
         r"(?is)<style\b[^>]*>.*?</style\s*>",
@@ -495,27 +506,48 @@ fn extract_text(html: &str) -> String {
         r"(?is)<svg\b[^>]*>.*?</svg\s*>",
         r"(?is)<form\b[^>]*>.*?</form\s*>",
         r"(?is)<head\b[^>]*>.*?</head\s*>",
-    ] {
-        let re = regex::Regex::new(pat).expect("static regex");
-        owned = re.replace_all(&owned, "").into_owned();
+    ];
+    static STRIP_RES: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
+        STRIP_PATTERNS
+            .iter()
+            .map(|pat| regex::Regex::new(pat).expect("static regex"))
+            .collect()
+    });
+    static BLOCK_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)</(p|div|section|article|header|footer|main|nav|aside|h[1-6]|li|tr|table|blockquote|pre|figure|figcaption)>|<br\s*/?>|</br>",
+        )
+        .expect("static regex")
+    });
+    let mut owned: Cow<'_, str> = Cow::Borrowed(html);
+    for re in STRIP_RES.iter() {
+        if re.is_match(&owned) {
+            let next = re.replace_all(&owned, "").into_owned();
+            owned = Cow::Owned(next);
+        }
     }
     // Block-level closers become paragraph breaks.
-    let block = regex::Regex::new(
-        r"(?i)</(p|div|section|article|header|footer|main|nav|aside|h[1-6]|li|tr|table|blockquote|pre|figure|figcaption)>|<br\s*/?>|</br>",
-    )
-    .expect("static regex");
-    let spaced = block.replace_all(&owned, "\n");
+    let spaced: Cow<'_, str> = if BLOCK_RE.is_match(&owned) {
+        Cow::Owned(BLOCK_RE.replace_all(&owned, "\n").into_owned())
+    } else {
+        Cow::Borrowed(&owned)
+    };
     let bare = strip_tags(&spaced);
     let decoded = decode_entities(&bare);
-    let mut out = String::new();
+    let mut out = String::with_capacity(decoded.len());
     for raw_line in decoded.split('\n') {
-        let line = raw_line
-            .replace('\u{00a0}', " ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !line.is_empty() {
-            out.push_str(&line);
+        let mut first = true;
+        for word in raw_line.split(|c: char| c.is_whitespace() || c == '\u{00a0}') {
+            if word.is_empty() {
+                continue;
+            }
+            if !first {
+                out.push(' ');
+            }
+            out.push_str(word);
+            first = false;
+        }
+        if !first {
             out.push('\n');
         }
     }
@@ -524,25 +556,32 @@ fn extract_text(html: &str) -> String {
 
 /// Strip any residual tags (also used to clean Brave `title` snippets).
 pub fn strip_tags(s: &str) -> String {
-    let re = regex::Regex::new(r"<[^<>]{1,200}>").expect("static regex");
-    decode_entities(&re.replace_all(s, "")).replace('\u{00a0}', " ")
+    static TAG_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"<[^<>]{1,200}>").expect("static regex"));
+    let stripped = TAG_RE.replace_all(s, "");
+    let decoded = decode_entities(&stripped);
+    if decoded.contains('\u{00a0}') {
+        decoded.replace('\u{00a0}', " ")
+    } else {
+        decoded
+    }
 }
 
 fn decode_entities(s: &str) -> String {
     // Named entities first (letters only, so `&amp;lt;` stays encoded).
+    static NUMERIC_RE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"&#([xX]?)([0-9a-fA-F]+);").expect("static regex"));
     let mut out = String::with_capacity(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '&' {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
             let mut j = i + 1;
-            let mut name = String::new();
-            while j < chars.len() && chars[j].is_ascii_alphanumeric() && name.len() < 10 {
-                name.push(chars[j]);
+            while j < bytes.len() && bytes[j].is_ascii_alphanumeric() && (j - i - 1) < 10 {
                 j += 1;
             }
-            if j < chars.len() && chars[j] == ';' && !name.is_empty() {
-                let rep = match name.as_str() {
+            if j < bytes.len() && bytes[j] == b';' && j > i + 1 {
+                let rep = match &s[i + 1..j] {
                     "amp" => Some("&"),
                     "lt" => Some("<"),
                     "gt" => Some(">"),
@@ -558,23 +597,24 @@ fn decode_entities(s: &str) -> String {
                 }
             }
         }
-        out.push(chars[i]);
-        i += 1;
+        let ch = s[i..].chars().next().expect("byte index on a char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     // Numeric entities (&#39; and &#x27;) as a second pass.
-    let re = regex::Regex::new(r"&#([xX]?)([0-9a-fA-F]+);").expect("static regex");
-    re.replace_all(&out, |caps: &regex::Captures| {
-        let hex = matches!(&caps[1], "x" | "X");
-        let val = if hex {
-            u32::from_str_radix(&caps[2], 16)
-        } else {
-            caps[2].parse::<u32>()
-        }
-        .ok()
-        .and_then(char::from_u32);
-        val.map(|c| c.to_string()).unwrap_or_default()
-    })
-    .to_string()
+    NUMERIC_RE
+        .replace_all(&out, |caps: &regex::Captures| {
+            let hex = matches!(&caps[1], "x" | "X");
+            let val = if hex {
+                u32::from_str_radix(&caps[2], 16)
+            } else {
+                caps[2].parse::<u32>()
+            }
+            .ok()
+            .and_then(char::from_u32);
+            val.map(|c| c.to_string()).unwrap_or_default()
+        })
+        .to_string()
 }
 
 #[cfg(test)]

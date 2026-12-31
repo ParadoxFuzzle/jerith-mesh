@@ -414,13 +414,14 @@ impl Guard {
             }
         }
         // Category filters. Block beats redact: apply redactions only if no
-        // category ever blocks.
-        let mut redacted = text.to_string();
+        // category ever blocks. Allocation happens only when a rule redacts.
+        let mut redacted: Option<String> = None;
+        let has_allowlist = !self.allowlist.is_empty();
         for rule in &self.categories {
             let candidates = rule.regex.find_iter(text);
             let mut hits = 0u64;
             for m in candidates {
-                if allowlisted(m.as_str()) {
+                if has_allowlist && allowlisted(m.as_str()) {
                     continue;
                 }
                 hits += 1;
@@ -456,10 +457,12 @@ impl Guard {
                     hits,
                 ));
                 if rule.action == FilterAction::Redact {
-                    redacted = rule
-                        .regex
-                        .replace_all(&redacted, rule.category.placeholder())
-                        .into_owned();
+                    let current = redacted.as_deref().unwrap_or(text);
+                    redacted = Some(
+                        rule.regex
+                            .replace_all(current, rule.category.placeholder())
+                            .into_owned(),
+                    );
                 }
             }
         }
@@ -479,7 +482,12 @@ impl Guard {
                 _ => {}
             }
         }
-        finished(&redacted, false, detections, &self.stats)
+        finished(
+            redacted.as_deref().unwrap_or(text),
+            false,
+            detections,
+            &self.stats,
+        )
     }
 
     /// Convenience: count of blocks in the last verdict caller cares about.
@@ -487,11 +495,11 @@ impl Guard {
         &self,
         messages: &[serde_json::Value],
     ) -> anyhow::Result<Option<Vec<serde_json::Value>>, GuardVerdict> {
-        let mut out = Vec::with_capacity(messages.len());
-        let mut any_redacted = false;
-        for msg in messages {
-            let mut m = msg.clone();
-            match m.get("content") {
+        // Clone nothing until the first redaction: clean payloads (the
+        // normal case) only pay the per-message screen pass.
+        let mut out: Option<Vec<serde_json::Value>> = None;
+        for (idx, msg) in messages.iter().enumerate() {
+            match msg.get("content") {
                 Some(serde_json::Value::String(content)) => {
                     let verdict = self.screen(content);
                     if verdict.blocked {
@@ -499,8 +507,11 @@ impl Guard {
                         return Err(verdict);
                     }
                     if verdict.redacted != content.as_str() {
-                        any_redacted = true;
+                        let mut m = msg.clone();
                         m["content"] = serde_json::Value::String(verdict.redacted);
+                        push_patched(&mut out, messages, idx, m);
+                    } else if let Some(v) = &mut out {
+                        v.push(msg.clone());
                     }
                 }
                 // Multimodal messages (content: [ {type: text|image_url, ...} ])
@@ -509,9 +520,8 @@ impl Guard {
                 // an image_url part array bypasses the guard entirely (its
                 // text fields are exactly where prompt-injection and PII live).
                 Some(serde_json::Value::Array(parts)) => {
-                    let mut parts = parts.clone();
-                    let mut part_redacted = false;
-                    for part in parts.iter_mut() {
+                    let mut patches: Vec<(usize, &'static str, String)> = Vec::new();
+                    for (pi, part) in parts.iter().enumerate() {
                         if !part.is_object() {
                             continue;
                         }
@@ -522,22 +532,50 @@ impl Guard {
                                     return Err(verdict);
                                 }
                                 if verdict.redacted != s {
-                                    any_redacted = true;
-                                    part_redacted = true;
-                                    part[field] = serde_json::Value::String(verdict.redacted);
+                                    patches.push((pi, field, verdict.redacted));
                                 }
                             }
                         }
                     }
-                    if part_redacted {
-                        m["content"] = serde_json::Value::Array(parts);
+                    if patches.is_empty() {
+                        if let Some(v) = &mut out {
+                            v.push(msg.clone());
+                        }
+                    } else {
+                        let mut m = msg.clone();
+                        if let Some(serde_json::Value::Array(parts_out)) = m.get_mut("content") {
+                            for (pi, field, value) in patches {
+                                parts_out[pi][field] = serde_json::Value::String(value);
+                            }
+                        }
+                        push_patched(&mut out, messages, idx, m);
                     }
                 }
-                _ => {}
+                _ => {
+                    if let Some(v) = &mut out {
+                        v.push(msg.clone());
+                    }
+                }
             }
-            out.push(m);
         }
-        Ok(if any_redacted { Some(out) } else { None })
+        Ok(out)
+    }
+}
+
+fn push_patched(
+    out: &mut Option<Vec<serde_json::Value>>,
+    messages: &[serde_json::Value],
+    idx: usize,
+    patched: serde_json::Value,
+) {
+    match out {
+        Some(v) => v.push(patched),
+        None => {
+            let mut v = Vec::with_capacity(messages.len());
+            v.extend(messages[..idx].iter().cloned());
+            v.push(patched);
+            *out = Some(v);
+        }
     }
 }
 

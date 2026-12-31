@@ -173,22 +173,46 @@ pub fn has_image_content(messages: &[serde_json::Value]) -> bool {
     })
 }
 
+/// Character count of `content_text` without allocating the joined string.
+fn content_char_count(content: &serde_json::Value) -> usize {
+    match content {
+        serde_json::Value::String(s) => s.chars().count(),
+        serde_json::Value::Array(parts) => {
+            let mut chars = 0usize;
+            let mut text_parts = 0usize;
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
+                    if text_parts > 0 {
+                        chars += 1; // the `\n` join separator
+                    }
+                    chars += t.chars().count();
+                    text_parts += 1;
+                }
+            }
+            chars
+        }
+        _ => 0,
+    }
+}
+
 /// The complexity verdict for a conversation: explicit `[deep]` tag, the
 /// marker phrases, sheer size, or many turns.
 pub fn is_complex(messages: &[serde_json::Value]) -> bool {
     let mut total_chars = 0usize;
     let mut user_turns = 0usize;
-    let mut last_user_text = String::new();
+    let mut last_user_content: Option<&serde_json::Value> = None;
     for m in messages {
+        let content = m.get("content").unwrap_or(&serde_json::Value::Null);
         if m.get("role").and_then(|r| r.as_str()) == Some("user") {
             user_turns += 1;
-            last_user_text = content_text(m.get("content").unwrap_or(&serde_json::Value::Null));
+            last_user_content = Some(content);
         }
-        total_chars += content_text(m.get("content").unwrap_or(&serde_json::Value::Null))
-            .chars()
-            .count();
+        total_chars += content_char_count(content);
     }
-    let lowered = last_user_text.to_lowercase();
+    let lowered = last_user_content
+        .map(content_text)
+        .unwrap_or_default()
+        .to_lowercase();
     COMPLEX_MARKERS.iter().any(|mk| lowered.contains(mk))
         || total_chars >= DEEP_MIN_CHARS
         || user_turns >= DEEP_MIN_USER_TURNS

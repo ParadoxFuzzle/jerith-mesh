@@ -69,7 +69,10 @@ impl RateLimiter {
     }
 
     /// True when this hit is within the key's budget for the current window.
-    pub fn allow(&self, key: String) -> bool {
+    /// Takes &str-style input so callers that already hold the key avoid an
+    /// allocation on every hot-path hit.
+    pub fn allow(&self, key: impl AsRef<str>) -> bool {
+        let key = key.as_ref();
         let now = Instant::now();
         let mut buckets = self.buckets.lock().unwrap();
         // Bucket-bloat guard: a key spray within one window could grow the
@@ -77,16 +80,23 @@ impl RateLimiter {
         if buckets.len() >= BUCKET_PRUNE_THRESHOLD {
             buckets.retain(|_, b| now.duration_since(b.window_start) < self.window);
         }
-        let b = buckets.entry(key).or_insert(Bucket {
-            window_start: now,
-            hits: 0,
-        });
-        if now.duration_since(b.window_start) >= self.window {
-            b.window_start = now;
-            b.hits = 0;
+        if let Some(b) = buckets.get_mut(key) {
+            if now.duration_since(b.window_start) >= self.window {
+                b.window_start = now;
+                b.hits = 0;
+            }
+            b.hits += 1;
+            b.hits <= self.max_hits
+        } else {
+            buckets.insert(
+                key.to_string(),
+                Bucket {
+                    window_start: now,
+                    hits: 1,
+                },
+            );
+            1 <= self.max_hits
         }
-        b.hits += 1;
-        b.hits <= self.max_hits
     }
 
     /// Seconds until the caller's window rolls over (429 Retry-After).
@@ -155,7 +165,7 @@ pub async fn enforce(
     next: Next,
 ) -> Response {
     match key {
-        Some(key) if !limiter.allow(key.clone()) => too_many_response(limiter, &key),
+        Some(key) if !limiter.allow(&key) => too_many_response(limiter, &key),
         _ => next.run(req).await,
     }
 }

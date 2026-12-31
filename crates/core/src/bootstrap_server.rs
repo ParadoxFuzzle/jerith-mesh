@@ -473,12 +473,12 @@ pub async fn limiters_guard(
     next: Next,
 ) -> Response {
     let mut key = crate::ratelimit::client_ip(&req).map(crate::ratelimit::ip_key);
-    let mut lane = l.anon.clone();
-    let path = req.uri().path();
+    let path_is_peers = req.uri().path() == "/v1/peers";
     let signed = ["x-jerith-pubkey", "x-jerith-stamp", "x-jerith-sig"]
         .iter()
         .all(|h| req.headers().get(*h).is_some());
-    if path == "/v1/peers" && signed {
+    let mut use_identity = false;
+    if path_is_peers && signed {
         let hdr = |name: &str| {
             req.headers()
                 .get(name)
@@ -497,10 +497,11 @@ pub async fn limiters_guard(
         let expected = auth.pubkey[..16.min(auth.pubkey.len())].to_string();
         if auth.validate(payload.as_bytes(), &expected).is_ok() && !auth.pubkey.is_empty() {
             key = Some(crate::ratelimit::identity_key(&auth.pubkey));
-            lane = l.identity.clone();
+            use_identity = true;
         }
     }
-    crate::ratelimit::enforce(&lane.clone(), key, req, next).await
+    let lane = if use_identity { &l.identity } else { &l.anon };
+    crate::ratelimit::enforce(lane, key, req, next).await
 }
 
 /// Split-out so tests can mount a tiny-budget limiter and reach 429s.

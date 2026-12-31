@@ -221,6 +221,7 @@ impl MemoryStore {
         // Score pass allocates nothing per row: the blob is read by
         // reference (no copy) and text is refetched for the top_k winners
         // only, by primary key, afterwards.
+        let qnorm = l2_norm(&qvec);
         let conn = self.conn.lock().await;
         let mut stmt = conn
             .prepare("SELECT id, dim, embedding, provider FROM memories")
@@ -232,7 +233,7 @@ impl MemoryStore {
                     id: row.get(0)?,
                     dim: row.get::<_, i64>(1)? as usize,
                     provider: provider_from_str(row.get_ref(3)?.as_str()?),
-                    score: ScoreOrd(cosine_bytes(&qvec, bytes)),
+                    score: ScoreOrd(cosine_bytes_with_norm(&qvec, qnorm, bytes)),
                 })
             })
             .context("scanning memories")?
@@ -373,6 +374,7 @@ impl MemoryStore {
                 .context(format!("no memory entry with id {seed_id}"))?;
             unpack_vector(&row)
         };
+        let seed_norm = l2_norm(&seed_vec);
         let conn = self.conn.lock().await;
         let mut stmt = conn
             .prepare("SELECT id, dim, embedding, provider FROM memories WHERE id != ?1")
@@ -384,7 +386,7 @@ impl MemoryStore {
                     id: row.get(0)?,
                     dim: row.get::<_, i64>(1)? as usize,
                     provider: provider_from_str(row.get_ref(3)?.as_str()?),
-                    score: ScoreOrd(cosine_bytes(&seed_vec, bytes)),
+                    score: ScoreOrd(cosine_bytes_with_norm(&seed_vec, seed_norm, bytes)),
                 })
             })
             .context("scanning memories for similar")?
@@ -478,13 +480,27 @@ pub fn hash_embed(text: &str, dim: usize) -> Vec<f32> {
     }
     let mut v = vec![0.0f32; dim];
     for token in text.split_whitespace() {
-        let tok = token.to_lowercase();
+        let tok: std::borrow::Cow<'_, str> = if token.is_ascii()
+            && !token.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            std::borrow::Cow::Borrowed(token)
+        } else {
+            std::borrow::Cow::Owned(token.to_lowercase())
+        };
         let h = fnv1a(tok.as_bytes()) as usize;
         let idx = h % dim;
         v[idx] += 1.0;
-        // Second hash for a second bucket reduces collisions.
-        let h2 = fnv1a(format!("2:{tok}").as_bytes()) as usize;
-        v[h2 % dim] += 0.5;
+        // Second hash for a second bucket reduces collisions (`2:{tok}`).
+        let mut h2 = 0xcbf29ce484222325u64;
+        for b in b"2:" {
+            h2 ^= *b as u64;
+            h2 = h2.wrapping_mul(0x100000001b3);
+        }
+        for b in tok.as_bytes() {
+            h2 ^= *b as u64;
+            h2 = h2.wrapping_mul(0x100000001b3);
+        }
+        v[(h2 as usize) % dim] += 0.5;
     }
     for slot in v.iter_mut() {
         if *slot > 0.0 {
@@ -521,16 +537,20 @@ fn truncate_matryoshka(v: &mut Vec<f32>, dim: usize) {
     }
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
+fn cosine_with_norm(a: &[f32], na: f32, b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let dot: f32 = a[..n].iter().zip(b[..n].iter()).map(|(x, y)| x * y).sum();
-    let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
     let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
     if na == 0.0 || nb == 0.0 {
         0.0
     } else {
         dot / (na * nb)
     }
+}
+
+#[cfg(test)]
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    cosine_with_norm(a, l2_norm(a), b)
 }
 
 fn pack_vector(v: &[f32]) -> Vec<u8> {
@@ -574,20 +594,20 @@ struct ScoredRow {
     score: ScoreOrd,
 }
 
+fn l2_norm(v: &[f32]) -> f32 {
+    v.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
 /// Cosine between a vector and a packed little-endian f32 blob (how the
 /// SQLite columns store embeddings) without materializing the unpacked
-/// vector per row. Semantics match `cosine(a, &unpack_vector(bytes))`
-/// exactly: dot over the shared prefix on mismatched lengths, norms over
-/// the full lengths, and a trailing partial chunk dropped like
-/// `unpack_vector` does.
-fn cosine_bytes(a: &[f32], bytes: &[u8]) -> f32 {
+/// vector per row, with the query's norm precomputed once per scan.
+fn cosine_bytes_with_norm(a: &[f32], na: f32, bytes: &[u8]) -> f32 {
     let chunks = bytes.as_chunks::<4>().0;
     let dot: f32 = a
         .iter()
         .zip(chunks.iter())
         .map(|(x, c)| x * f32::from_le_bytes(*c))
         .sum();
-    let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
     let nb: f32 = chunks
         .iter()
         .map(|c| {
@@ -601,6 +621,17 @@ fn cosine_bytes(a: &[f32], bytes: &[u8]) -> f32 {
     } else {
         dot / (na * nb)
     }
+}
+
+/// Cosine between a vector and a packed little-endian f32 blob (how the
+/// SQLite columns store embeddings) without materializing the unpacked
+/// vector per row. Semantics match `cosine(a, &unpack_vector(bytes))`
+/// exactly: dot over the shared prefix on mismatched lengths, norms over
+/// the full lengths, and a trailing partial chunk dropped like
+/// `unpack_vector` does.
+#[cfg(test)]
+fn cosine_bytes(a: &[f32], bytes: &[u8]) -> f32 {
+    cosine_bytes_with_norm(a, l2_norm(a), bytes)
 }
 
 /// Deterministic top-k over a scanned score list: O(n) partition, then a
@@ -1190,6 +1221,7 @@ impl PgMemoryStore {
             .query(rows_query, &[])
             .await
             .context("scanning memories")?;
+        let qnorm = l2_norm(qvec);
         let mut hits = Vec::with_capacity(rows.len());
         for row in &rows {
             if exclude == Some(row.get::<_, i64>(0)) {
@@ -1202,7 +1234,7 @@ impl PgMemoryStore {
             } else {
                 unpack_vector(&row.get::<_, Vec<u8>>(5))
             };
-            hit.score = cosine(qvec, &stored);
+            hit.score = cosine_with_norm(qvec, qnorm, &stored);
             hits.push(hit);
         }
         hits.sort_by(|a, b| {

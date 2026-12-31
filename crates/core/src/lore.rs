@@ -276,22 +276,16 @@ impl LoreIndex {
             .entries
             .iter()
             .map(|e| {
-                let hay = format!(
-                    "{} {} {} {}",
-                    e.title,
-                    e.heading.as_deref().unwrap_or(""),
-                    e.tags.join(" "),
-                    e.full_text
-                )
-                .to_ascii_lowercase();
+                let heading = e.heading.as_deref().unwrap_or("");
+                let title_heading = format!("{} {}", e.title, heading).to_ascii_lowercase();
+                let tags = e.tags.join(" ");
+                let hay = format!("{} {} {} {}", e.title, heading, tags, e.full_text)
+                    .to_ascii_lowercase();
                 let score: u32 = terms
                     .iter()
                     .map(|t| {
-                        // Title/heading/taq matches weigh more than body hits.
-                        let in_title = format!("{} {}", e.title, e.heading.as_deref().unwrap_or(""))
-                            .to_ascii_lowercase()
-                            .matches(t)
-                            .count() as u32;
+                        // Title/heading/tag matches weigh more than body hits.
+                        let in_title = title_heading.matches(t).count() as u32;
                         let in_body = hay.matches(t).count().min(4) as u32;
                         in_title * 3 + in_body
                     })
