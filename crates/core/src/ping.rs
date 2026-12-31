@@ -3450,10 +3450,7 @@ mod tests {
         );
         assert_eq!(
             ping_targets(&reg, "self"),
-            vec![(
-                "aaaa".to_string(),
-                "http://127.0.0.1:9/health".to_string()
-            )],
+            vec![("aaaa".to_string(), "http://127.0.0.1:9/health".to_string())],
             "the health loop must keep probing it"
         );
         reg.record_ping_ok("aaaa", 7);

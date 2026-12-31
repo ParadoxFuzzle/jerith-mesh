@@ -597,7 +597,10 @@ fn decode_entities(s: &str) -> String {
                 }
             }
         }
-        let ch = s[i..].chars().next().expect("byte index on a char boundary");
+        let ch = s[i..]
+            .chars()
+            .next()
+            .expect("byte index on a char boundary");
         out.push(ch);
         i += ch.len_utf8();
     }

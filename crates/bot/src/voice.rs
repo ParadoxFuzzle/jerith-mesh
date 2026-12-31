@@ -784,10 +784,7 @@ async fn captions_session(
         {
             let _ = cap_tx.send(t.to_string());
         }
-        if v.get("goAway").is_some() {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(v.get("goAway").is_none())
     })
     .await
 }

@@ -414,7 +414,6 @@ impl CoordinatorStore {
         let rows = stmt
             .query_map(
                 params
-                    .as_slice()
                     .iter()
                     .map(|p| p.as_ref())
                     .collect::<Vec<_>>()

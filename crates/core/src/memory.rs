@@ -199,7 +199,7 @@ impl MemoryStore {
                     dim as i64,
                     bytes,
                     provider_str(provider),
-                    crate::bootstrap::now_ms()
+                    crate::bootstrap::now_ms() as i64
                 ],
             )
             .context("inserting memory")?;
@@ -480,13 +480,12 @@ pub fn hash_embed(text: &str, dim: usize) -> Vec<f32> {
     }
     let mut v = vec![0.0f32; dim];
     for token in text.split_whitespace() {
-        let tok: std::borrow::Cow<'_, str> = if token.is_ascii()
-            && !token.bytes().any(|b| b.is_ascii_uppercase())
-        {
-            std::borrow::Cow::Borrowed(token)
-        } else {
-            std::borrow::Cow::Owned(token.to_lowercase())
-        };
+        let tok: std::borrow::Cow<'_, str> =
+            if token.is_ascii() && !token.bytes().any(|b| b.is_ascii_uppercase()) {
+                std::borrow::Cow::Borrowed(token)
+            } else {
+                std::borrow::Cow::Owned(token.to_lowercase())
+            };
         let h = fnv1a(tok.as_bytes()) as usize;
         let idx = h % dim;
         v[idx] += 1.0;
@@ -2676,7 +2675,7 @@ mod tests {
                     score: 0.0,
                     dim: row.get::<_, i64>(2)? as usize,
                     provider: provider_from_str(&provider_s),
-                    created_ms: row.get(5)?,
+                    created_ms: row.get::<_, i64>(5)?.max(0) as u64,
                 };
                 hit.score = cosine(&qvec, &unpack_vector(&bytes));
                 Ok(hit)
